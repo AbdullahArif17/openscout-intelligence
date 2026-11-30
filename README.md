@@ -2,6 +2,8 @@
 
 A full-stack football scouting, spatial pitch analysis, and live 2026 match telemetry platform built with **Rust (`Axum` + `Tokio` + `SQLx`)**, **PostgreSQL 16**, **Next.js 15 (TypeScript)**, and a **Python (`mplsoccer` + `statsbombpy`)** visualization sidecar.
 
+![OpenScout Intelligence Dashboard](docs/images/openscout_milestone3_dashboard.png)
+
 ![UCL Live Match Breakdown (Nov 24, 2026)](docs/images/ucl_nov2026_rma_psv_analysis.png)
 
 ## Architecture
