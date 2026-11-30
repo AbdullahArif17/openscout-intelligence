@@ -1,16 +1,19 @@
 mod ingest;
 mod live;
 mod models;
+mod scouting;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
 use live::LiveMatchReport;
 use models::{HealthResponse, MatchSummaryResponse};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use scouting::{ScoutedPlayerMetrics, SimilarPlayerMatch};
+use serde::{Deserialize, Serialize};
+use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
 use std::net::SocketAddr;
 use tower_http::cors::CorsLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -18,6 +21,30 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 #[derive(Clone)]
 pub struct AppState {
     pub db: Option<PgPool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IngestQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScoutingQuery {
+    pub min_passes: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct PitchShotEvent {
+    pub player_name: Option<String>,
+    pub team_name: String,
+    pub minute: i32,
+    pub location_x: f64,
+    pub location_y: f64,
+    pub end_x: Option<f64>,
+    pub end_y: Option<f64>,
+    pub xg: Option<f64>,
+    pub outcome: Option<String>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -32,20 +59,24 @@ pub fn build_router(state: AppState) -> Router {
             post(ingest_match_events),
         )
         .route(
+            "/api/v1/matches/:match_id/shots",
+            get(get_match_shots_from_db),
+        )
+        .route(
+            "/api/v1/ingest/competition/:comp_id/season/:season_id",
+            post(ingest_competition_season),
+        )
+        .route("/api/v1/scouting/players", get(list_scouted_players))
+        .route(
+            "/api/v1/scouting/players/:player_id/similar",
+            get(find_similar_players),
+        )
+        .route(
             "/api/v1/live/:league/matches/:event_id",
             get(get_live_match_report),
         )
         .layer(CorsLayer::permissive())
         .with_state(state)
-}
-
-async fn get_live_match_report(
-    Path((league, event_id)): Path<(String, String)>,
-) -> Result<Json<LiveMatchReport>, (StatusCode, String)> {
-    let report = live::fetch_live_match_report(&league, &event_id)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Live feed fetch failed: {e}")))?;
-    Ok(Json(report))
 }
 
 async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -54,6 +85,23 @@ async fn health_check(State(state): State<AppState>) -> Json<HealthResponse> {
         engine: "openscout-core-rust",
         db_connected: state.db.is_some(),
     })
+}
+
+async fn get_live_match_report(
+    State(state): State<AppState>,
+    Path((league, event_id)): Path<(String, String)>,
+) -> Result<Json<LiveMatchReport>, (StatusCode, String)> {
+    let report = live::fetch_live_match_report(&league, &event_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Live feed fetch failed: {e}")))?;
+
+    if let Some(pool) = &state.db {
+        if let Err(err) = live::save_live_match_to_db(pool, &report).await {
+            tracing::warn!("Failed to persist live match snapshot: {err}");
+        }
+    }
+
+    Ok(Json(report))
 }
 
 async fn get_match_player_summary(
@@ -86,7 +134,7 @@ async fn ingest_match_events(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("StatsBomb fetch failed: {e}")))?;
 
-    let inserted = ingest::persist_events_to_db(pool, match_id, &events)
+    let inserted = ingest::persist_events_to_db(pool, match_id, &events, None)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB insert failed: {e}")))?;
 
@@ -95,6 +143,146 @@ async fn ingest_match_events(
         "fetched_events": events.len(),
         "inserted_rows": inserted
     })))
+}
+
+async fn ingest_competition_season(
+    State(state): State<AppState>,
+    Path((comp_id, season_id)): Path<(i32, i32)>,
+    Query(query): Query<IngestQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let Some(pool) = &state.db else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL is not connected. Start Docker and set DATABASE_URL.".to_string(),
+        ));
+    };
+
+    let limit = query.limit.unwrap_or(5).min(20);
+    let matches = ingest::fetch_competition_matches(comp_id, season_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("StatsBomb matches fetch failed: {e}")))?;
+
+    let mut total_events = 0usize;
+    let mut total_inserted = 0usize;
+    let mut ingested_match_ids = Vec::new();
+
+    for meta in matches.iter().take(limit) {
+        let t0 = std::time::Instant::now();
+        tracing::info!("Fetching StatsBomb events for match {}...", meta.match_id);
+        let events = ingest::fetch_statsbomb_events(meta.match_id)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Events fetch failed: {e}")))?;
+        let fetch_ms = t0.elapsed().as_millis();
+
+        let t1 = std::time::Instant::now();
+        let inserted = ingest::persist_events_to_db(pool, meta.match_id, &events, Some(meta))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB insert failed: {e}")))?;
+        let db_ms = t1.elapsed().as_millis();
+
+        tracing::info!(
+            "Match {}: fetched {} events in {}ms, inserted {} rows in {}ms",
+            meta.match_id,
+            events.len(),
+            fetch_ms,
+            inserted,
+            db_ms
+        );
+        total_events += events.len();
+        total_inserted += inserted;
+        ingested_match_ids.push(meta.match_id);
+    }
+
+    Ok(Json(serde_json::json!({
+        "competition_id": comp_id,
+        "season_id": season_id,
+        "matches_processed": ingested_match_ids.len(),
+        "match_ids": ingested_match_ids,
+        "total_events": total_events,
+        "inserted_rows": total_inserted
+    })))
+}
+
+async fn list_scouted_players(
+    State(state): State<AppState>,
+    Query(query): Query<ScoutingQuery>,
+) -> Result<Json<Vec<ScoutedPlayerMetrics>>, (StatusCode, String)> {
+    let Some(pool) = &state.db else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL is not connected.".to_string(),
+        ));
+    };
+
+    let min_passes = query.min_passes.unwrap_or(10);
+    let limit = query.limit.unwrap_or(25).min(100);
+    let rows = scouting::get_scouted_players(pool, min_passes, limit)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Scouting query failed: {e}")))?;
+
+    Ok(Json(rows))
+}
+
+async fn find_similar_players(
+    State(state): State<AppState>,
+    Path(player_id): Path<i32>,
+    Query(query): Query<ScoutingQuery>,
+) -> Result<Json<Vec<SimilarPlayerMatch>>, (StatusCode, String)> {
+    let Some(pool) = &state.db else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL is not connected.".to_string(),
+        ));
+    };
+
+    let limit = query.limit.unwrap_or(5).min(20);
+    let rows = scouting::get_similar_players(pool, player_id, limit)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Similarity query failed: {e}")))?;
+
+    Ok(Json(rows))
+}
+
+async fn get_match_shots_from_db(
+    State(state): State<AppState>,
+    Path(match_id): Path<i32>,
+) -> Result<Json<Vec<PitchShotEvent>>, (StatusCode, String)> {
+    let Some(pool) = &state.db else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL is not connected.".to_string(),
+        ));
+    };
+
+    let shots = sqlx::query_as::<_, PitchShotEvent>(
+        r#"
+        SELECT
+            p.name AS player_name,
+            t.name AS team_name,
+            e.minute,
+            e.location_x,
+            e.location_y,
+            e.end_x,
+            e.end_y,
+            e.xg,
+            e.outcome
+        FROM match_events e
+        LEFT JOIN players p ON p.id = e.player_id
+        JOIN teams t ON t.id = e.team_id
+        WHERE e.match_id = $1
+          AND e.event_type = 'Shot'
+          AND e.period <= 4
+          AND e.location_x IS NOT NULL
+          AND e.location_y IS NOT NULL
+        ORDER BY e.period ASC, e.minute ASC, e.second ASC
+        "#,
+    )
+    .bind(match_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Shots query failed: {e}")))?;
+
+    Ok(Json(shots))
 }
 
 #[tokio::main]
@@ -110,7 +298,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let db = match std::env::var("DATABASE_URL") {
-        Ok(url) => match PgPoolOptions::new().max_connections(5).connect(&url).await {
+        Ok(url) => match PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&url)
+            .await
+        {
             Ok(pool) => {
                 sqlx::migrate!("./migrations").run(&pool).await?;
                 tracing::info!("Connected to PostgreSQL and applied migrations");

@@ -209,6 +209,44 @@ pub fn transform_espn_summary(
     }
 }
 
+/// Upsert a live 2026 match snapshot into PostgreSQL JSONB storage.
+pub async fn save_live_match_to_db(
+    pool: &sqlx::PgPool,
+    report: &LiveMatchReport,
+) -> anyhow::Result<()> {
+    let home = report.teams.iter().find(|t| t.home_away == "home");
+    let away = report.teams.iter().find(|t| t.home_away == "away");
+    let home_name = home.map(|t| t.team_name.as_str()).unwrap_or("Unknown");
+    let away_name = away.map(|t| t.team_name.as_str()).unwrap_or("Unknown");
+    let home_score = home.map(|t| t.score.as_str()).unwrap_or("0");
+    let away_score = away.map(|t| t.score.as_str()).unwrap_or("0");
+    let payload = serde_json::to_value(report)?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO live_matches (league, event_id, match_date, home_team, away_team, home_score, away_score, report_payload, fetched_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        ON CONFLICT (league, event_id) DO UPDATE SET
+            home_score = EXCLUDED.home_score,
+            away_score = EXCLUDED.away_score,
+            report_payload = EXCLUDED.report_payload,
+            fetched_at = NOW()
+        "#,
+    )
+    .bind(&report.league)
+    .bind(&report.event_id)
+    .bind(&report.match_date)
+    .bind(home_name)
+    .bind(away_name)
+    .bind(home_score)
+    .bind(away_score)
+    .bind(payload)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

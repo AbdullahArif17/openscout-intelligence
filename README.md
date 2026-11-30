@@ -1,27 +1,35 @@
 # OpenScout Intelligence
 
-A full-stack football scouting and match event analytics platform powered by **Hudl/StatsBomb Open Data**, **FastAPI**, **PostgreSQL**, and **Next.js**.
+A full-stack football scouting, spatial pitch analysis, and live 2026 match telemetry platform built with **Rust (`Axum` + `Tokio` + `SQLx`)**, **PostgreSQL 16**, **Next.js 15 (TypeScript)**, and a **Python (`mplsoccer` + `statsbombpy`)** visualization sidecar.
 
-![Argentina 2022 World Cup Final xG Shot Map](docs/images/wc2022_final_argentina_shotmap.png)
+![UCL Live Match Breakdown (Nov 24, 2026)](docs/images/ucl_nov2026_rma_psv_analysis.png)
 
 ## Architecture
 
-- **Rust Core (`/backend-rust`)**: High-performance `Axum` + `Tokio` + `SQLx` REST API & StatsBomb JSON ETL engine backed by PostgreSQL 16 (hybrid relational + `JSONB` event schema).
-- **Analytics Sidecar (`/backend`)**: Python `statsbombpy` + `mplsoccer` scripts for publication-grade pitch visualizations and ML experiments.
-- **Frontend (`/frontend`)**: Next.js 15, TypeScript, Tailwind CSS (Milestone 4).
+- **Rust Core (`/backend-rust`)**:
+  - **Bulk ETL (`UNNEST`)**: Fetches Hudl/StatsBomb Open Data via `cdn.jsdelivr.net` (with `gzip` + raw fallback) and batch-inserts ~4,000 events per match into PostgreSQL in a single SQL transaction (`<750 ms` DB write).
+  - **SQL Scouting Engine**: Uses PostgreSQL CTEs, `PERCENT_RANK()` window functions, spatial final-third entry filters (`location_x < 80 AND end_x >= 80`), and Z-score Euclidean distance similarity matching.
+  - **Live 2026 Match Telemetry**: Real-time connector for current-season UEFA Champions League & Premier League match reports with `JSONB` persistence.
+- **Frontend (`/frontend`)**: Next.js 15 App Router, TypeScript, Tailwind CSS v4 — featuring the SQL Scouting Leaderboard, Z-score player similarity inspector, interactive 120x80 SVG Pitch Shot Map, and Live 2026 Match Center.
+- **Analytics Sidecar (`/backend`)**: Python `statsbombpy` + `mplsoccer` + `matplotlib` scripts for publication-grade charts.
 
-## Quick Start (Backend)
+## Quick Start
 
-1. Start PostgreSQL:
+1. **Start PostgreSQL 16:**
    ```bash
    docker compose up -d
    ```
-2. Install dependencies with `uv`:
+2. **Run Rust Core (`http://localhost:8080`):**
    ```bash
-   cd backend
-   uv sync
+   cd backend-rust
+   cargo run
    ```
-3. Run the API:
+3. **Run Next.js Frontend (`http://localhost:3000`):**
    ```bash
-   uv run uvicorn app.main:app --reload
+   cd frontend
+   npm install && npm run dev
+   ```
+4. **Ingest Euro 2024 Data:**
+   ```bash
+   curl -X POST "http://localhost:8080/api/v1/ingest/competition/55/season/282?limit=5"
    ```
