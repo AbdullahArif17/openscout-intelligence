@@ -1,7 +1,7 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ScoutedPlayerMetrics {
     pub player_id: i32,
     pub player_name: String,
@@ -20,7 +20,7 @@ pub struct ScoutedPlayerMetrics {
     pub progression_percentile: f64,
 }
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 pub struct SimilarPlayerMatch {
     pub player_id: i32,
     pub player_name: String,
@@ -31,12 +31,56 @@ pub struct SimilarPlayerMatch {
     pub similarity_score: f64,
 }
 
-/// Query aggregated scouting leaderboards with PostgreSQL CTEs and PERCENT_RANK() window functions.
-pub async fn get_scouted_players(
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct PlayerSpatialProfile {
+    pub box_shots: i64,
+    pub outside_box_shots: i64,
+    pub avg_shot_distance: f64,
+    pub progressive_passes: i64,
+    pub progressive_carries: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoutFilter {
+    pub min_passes: i64,
+    pub min_xg: f64,
+    pub min_pass_acc: f64,
+    pub min_final_third: i64,
+    pub search_term: Option<String>,
+    pub sort_by: String,
+    pub limit: i64,
+}
+
+impl Default for ScoutFilter {
+    fn default() -> Self {
+        Self {
+            min_passes: 10,
+            min_xg: 0.0,
+            min_pass_acc: 0.0,
+            min_final_third: 0,
+            search_term: None,
+            sort_by: "xg".to_string(),
+            limit: 25,
+        }
+    }
+}
+
+/// Query aggregated scouting leaderboards with PostgreSQL CTEs, PERCENT_RANK(), and dynamic filters.
+pub async fn query_scouted_players(
     pool: &PgPool,
-    min_passes: i64,
-    limit: i64,
+    filter: &ScoutFilter,
 ) -> anyhow::Result<Vec<ScoutedPlayerMetrics>> {
+    let search_pattern = filter
+        .search_term
+        .as_ref()
+        .map(|s| format!("%{}%", s.trim().to_lowercase()));
+    let sort_mode = match filter.sort_by.as_str() {
+        "pass_accuracy" => "pass_accuracy",
+        "progression" => "progression",
+        "goals" => "goals",
+        _ => "xg",
+    };
+
     let rows = sqlx::query_as::<_, ScoutedPlayerMetrics>(
         r#"
         WITH player_agg AS (
@@ -72,34 +116,117 @@ pub async fn get_scouted_players(
                     ELSE 0.0
                 END AS pass_accuracy_pct
             FROM player_agg
+        ),
+        ranked AS (
+            SELECT
+                player_id,
+                player_name,
+                primary_position,
+                team_name,
+                matches_played,
+                shots,
+                goals,
+                ROUND(total_xg::numeric, 3)::float8 AS total_xg,
+                passes_attempted,
+                passes_completed,
+                pass_accuracy_pct,
+                final_third_entries,
+                ROUND((PERCENT_RANK() OVER (ORDER BY total_xg) * 100.0)::numeric, 1)::float8 AS xg_percentile,
+                ROUND((PERCENT_RANK() OVER (ORDER BY pass_accuracy_pct) * 100.0)::numeric, 1)::float8 AS pass_acc_percentile,
+                ROUND((PERCENT_RANK() OVER (ORDER BY final_third_entries) * 100.0)::numeric, 1)::float8 AS progression_percentile
+            FROM enriched
         )
-        SELECT
-            player_id,
-            player_name,
-            primary_position,
-            team_name,
-            matches_played,
-            shots,
-            goals,
-            ROUND(total_xg::numeric, 3)::float8 AS total_xg,
-            passes_attempted,
-            passes_completed,
-            pass_accuracy_pct,
-            final_third_entries,
-            ROUND((PERCENT_RANK() OVER (ORDER BY total_xg) * 100.0)::numeric, 1)::float8 AS xg_percentile,
-            ROUND((PERCENT_RANK() OVER (ORDER BY pass_accuracy_pct) * 100.0)::numeric, 1)::float8 AS pass_acc_percentile,
-            ROUND((PERCENT_RANK() OVER (ORDER BY final_third_entries) * 100.0)::numeric, 1)::float8 AS progression_percentile
-        FROM enriched
-        ORDER BY total_xg DESC, final_third_entries DESC
-        LIMIT $2
+        SELECT *
+        FROM ranked
+        WHERE total_xg >= $2
+          AND pass_accuracy_pct >= $3
+          AND final_third_entries >= $4
+          AND (
+              $5::text IS NULL
+              OR LOWER(player_name) LIKE $5
+              OR LOWER(team_name) LIKE $5
+              OR LOWER(COALESCE(primary_position, '')) LIKE $5
+          )
+        ORDER BY
+            CASE WHEN $6 = 'pass_accuracy' THEN pass_accuracy_pct END DESC,
+            CASE WHEN $6 = 'progression' THEN final_third_entries END DESC,
+            CASE WHEN $6 = 'goals' THEN goals END DESC,
+            total_xg DESC,
+            final_third_entries DESC
+        LIMIT $7
         "#,
     )
-    .bind(min_passes)
-    .bind(limit)
+    .bind(filter.min_passes)
+    .bind(filter.min_xg)
+    .bind(filter.min_pass_acc)
+    .bind(filter.min_final_third)
+    .bind(search_pattern)
+    .bind(sort_mode)
+    .bind(filter.limit)
     .fetch_all(pool)
     .await?;
 
     Ok(rows)
+}
+
+/// Fetch a single player's percentile metrics from the full cohort.
+pub async fn get_player_metrics(
+    pool: &PgPool,
+    player_id: i32,
+) -> anyhow::Result<Option<ScoutedPlayerMetrics>> {
+    let all = query_scouted_players(
+        pool,
+        &ScoutFilter {
+            min_passes: 1,
+            limit: 500,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(all.into_iter().find(|p| p.player_id == player_id))
+}
+
+/// Compute spatial shot-zone and progressive action counts directly in PostgreSQL.
+pub async fn get_player_spatial_profile(
+    pool: &PgPool,
+    player_id: i32,
+) -> anyhow::Result<PlayerSpatialProfile> {
+    let row = sqlx::query_as::<_, PlayerSpatialProfile>(
+        r#"
+        SELECT
+            COUNT(*) FILTER (
+                WHERE event_type = 'Shot' AND period <= 4
+                  AND location_x >= 102.0 AND location_y BETWEEN 18.0 AND 62.0
+            ) AS box_shots,
+            COUNT(*) FILTER (
+                WHERE event_type = 'Shot' AND period <= 4
+                  AND (location_x < 102.0 OR location_y NOT BETWEEN 18.0 AND 62.0)
+            ) AS outside_box_shots,
+            COALESCE(
+                ROUND(
+                    AVG(SQRT(POWER(120.0 - location_x, 2) + POWER(40.0 - location_y, 2)))
+                    FILTER (WHERE event_type = 'Shot' AND period <= 4 AND location_x IS NOT NULL)::numeric,
+                    1
+                )::float8,
+                0.0
+            ) AS avg_shot_distance,
+            COUNT(*) FILTER (
+                WHERE event_type = 'Pass' AND period <= 4 AND outcome IS NULL
+                  AND end_x - location_x >= 10.0 AND location_x >= 40.0
+            ) AS progressive_passes,
+            COUNT(*) FILTER (
+                WHERE event_type = 'Carry' AND period <= 4
+                  AND end_x - location_x >= 10.0
+            ) AS progressive_carries
+        FROM match_events
+        WHERE player_id = $1
+        "#,
+    )
+    .bind(player_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row)
 }
 
 /// Find stylistically similar players using normalized Euclidean distance across per-match rates in SQL.

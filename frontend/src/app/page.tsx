@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Activity, Database, Radar, Search, Sparkles } from "lucide-react";
+import { Activity, Bot, Database, Radar, Search, Sparkles } from "lucide-react";
 import { PitchShotMap, ShotPoint } from "@/components/PitchShotMap";
+import { AiScoutAssistant } from "@/components/AiScoutAssistant";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
@@ -72,13 +73,34 @@ const PITCH_MATCHES = [
   { label: "World Cup 2022 Final: Argentina 3-3 France", id: 3869685 },
 ];
 
+interface PlayerDossier {
+  spatial: {
+    box_shots: number;
+    outside_box_shots: number;
+    avg_shot_distance: number;
+    progressive_passes: number;
+    progressive_carries: number;
+  };
+  report: {
+    tactical_archetype: string;
+    executive_summary: string;
+    strengths: string[];
+    development_areas: string[];
+    ideal_system_fit: string;
+    recruitment_verdict: string;
+  };
+  source: string;
+}
+
 export default function OpenScoutDashboard() {
-  const [tab, setTab] = useState<"scouting" | "pitch" | "live">("scouting");
+  const [tab, setTab] = useState<"scouting" | "pitch" | "live" | "assistant">("scouting");
   const [health, setHealth] = useState<HealthState | null>(null);
   const [players, setPlayers] = useState<ScoutedPlayer[]>([]);
   const [search, setSearch] = useState("");
   const [selectedPlayer, setSelectedPlayer] = useState<ScoutedPlayer | null>(null);
   const [similarPlayers, setSimilarPlayers] = useState<SimilarPlayer[]>([]);
+  const [dossier, setDossier] = useState<PlayerDossier | null>(null);
+  const [dossierLoading, setDossierLoading] = useState(false);
   const [pitchMatchId, setPitchMatchId] = useState<number>(3943043);
   const [shots, setShots] = useState<ShotPoint[]>([]);
   const [liveIdx, setLiveIdx] = useState<number>(0);
@@ -102,10 +124,18 @@ export default function OpenScoutDashboard() {
 
   useEffect(() => {
     if (!selectedPlayer) return;
+    setDossier(null);
+    setDossierLoading(true);
     fetch(`${API_BASE}/api/v1/scouting/players/${selectedPlayer.player_id}/similar?limit=5`)
       .then((r) => (r.ok ? r.json() : []))
       .then(setSimilarPlayers)
       .catch(() => setSimilarPlayers([]));
+
+    fetch(`${API_BASE}/api/v1/scouting/players/${selectedPlayer.player_id}/dossier`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then(setDossier)
+      .catch(() => setDossier(null))
+      .finally(() => setDossierLoading(false));
   }, [selectedPlayer]);
 
   useEffect(() => {
@@ -182,18 +212,20 @@ export default function OpenScoutDashboard() {
       <nav className="flex flex-wrap gap-2">
         {[
           { id: "scouting", label: "SQL Scouting Leaderboard & Similarity" },
+          { id: "assistant", label: "AI Recruitment Scout" },
           { id: "pitch", label: "Interactive 120x80 Shot Map" },
           { id: "live", label: "Live 2026 UCL / EPL Telemetry" },
         ].map((item) => (
           <button
             key={item.id}
-            onClick={() => setTab(item.id as "scouting" | "pitch" | "live")}
-            className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
+            onClick={() => setTab(item.id as "scouting" | "assistant" | "pitch" | "live")}
+            className={`px-4 py-2 rounded-lg text-sm font-medium transition flex items-center gap-1.5 ${
               tab === item.id
                 ? "bg-sky-500 text-slate-950 font-semibold"
                 : "bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800"
             }`}
           >
+            {item.id === "assistant" && <Bot className="w-4 h-4" />}
             {item.label}
           </button>
         ))}
@@ -209,7 +241,7 @@ export default function OpenScoutDashboard() {
                   PostgreSQL Percentile Scouting Matrix
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Computed via SQL CTEs + `PERCENT_RANK()` window functions · Click any player for similarity matching
+                  Computed via SQL CTEs + PERCENT_RANK() window functions · Click any player for AI dossier &amp; similarity
                 </p>
               </div>
               <div className="relative">
@@ -353,6 +385,52 @@ export default function OpenScoutDashboard() {
                     ))}
                   </div>
                 </div>
+
+                {/* AI Tactical Scout Dossier */}
+                <div className="pt-3 border-t border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-xs font-mono text-sky-300 uppercase">
+                      <Bot className="w-3.5 h-3.5" />
+                      AI Tactical Scout Dossier
+                    </span>
+                    {dossier && (
+                      <span className="text-[10px] font-mono text-slate-500">
+                        {dossier.source}
+                      </span>
+                    )}
+                  </div>
+                  {dossierLoading ? (
+                    <p className="text-xs text-slate-500">Synthesizing tactical profile...</p>
+                  ) : dossier ? (
+                    <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-3.5 space-y-2.5 text-xs">
+                      <div className="inline-block px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 font-semibold border border-sky-500/30">
+                        {dossier.report.tactical_archetype}
+                      </div>
+                      <p className="text-slate-300 leading-relaxed">
+                        {dossier.report.executive_summary}
+                      </p>
+                      <div className="grid grid-cols-3 gap-1.5 pt-1 text-[11px] font-mono text-slate-400">
+                        <div className="bg-slate-900 rounded px-2 py-1">
+                          Box Shots: <span className="text-slate-100">{dossier.spatial.box_shots}</span>
+                        </div>
+                        <div className="bg-slate-900 rounded px-2 py-1">
+                          Avg Dist: <span className="text-slate-100">{dossier.spatial.avg_shot_distance}m</span>
+                        </div>
+                        <div className="bg-slate-900 rounded px-2 py-1">
+                          Prog Pass: <span className="text-slate-100">{dossier.spatial.progressive_passes}</span>
+                        </div>
+                      </div>
+                      <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                        {dossier.report.strengths.slice(0, 2).map((s, idx) => (
+                          <li key={idx}>{s}</li>
+                        ))}
+                      </ul>
+                      <div className="text-[11px] text-emerald-400 font-medium pt-1">
+                        {dossier.report.recruitment_verdict}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
               </>
             ) : (
               <p className="text-xs text-slate-400">
@@ -363,7 +441,10 @@ export default function OpenScoutDashboard() {
         </section>
       )}
 
-      {/* TAB 2: Interactive 120x80 Pitch Shot Map */}
+      {/* TAB 2: AI Recruitment Scout Assistant */}
+      {tab === "assistant" && <AiScoutAssistant apiBase={API_BASE} />}
+
+      {/* TAB 3: Interactive 120x80 Pitch Shot Map */}
       {tab === "pitch" && (
         <section className="space-y-4">
           <div className="flex flex-wrap gap-2">

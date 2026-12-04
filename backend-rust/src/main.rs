@@ -1,8 +1,10 @@
+mod ai_scout;
 mod ingest;
 mod live;
 mod models;
 mod scouting;
 
+use ai_scout::{AssistantQueryResponse, PlayerAiDossierResponse};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -11,7 +13,7 @@ use axum::{
 };
 use live::LiveMatchReport;
 use models::{HealthResponse, MatchSummaryResponse};
-use scouting::{ScoutedPlayerMetrics, SimilarPlayerMatch};
+use scouting::{ScoutFilter, ScoutedPlayerMetrics, SimilarPlayerMatch};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
 use std::net::SocketAddr;
@@ -32,6 +34,11 @@ pub struct IngestQuery {
 pub struct ScoutingQuery {
     pub min_passes: Option<i64>,
     pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssistantPromptRequest {
+    pub prompt: String,
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -70,6 +77,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/scouting/players/:player_id/similar",
             get(find_similar_players),
+        )
+        .route(
+            "/api/v1/scouting/players/:player_id/dossier",
+            get(get_player_ai_dossier),
+        )
+        .route(
+            "/api/v1/scouting/assistant/query",
+            post(query_ai_scouting_assistant),
         )
         .route(
             "/api/v1/live/:league/matches/:event_id",
@@ -214,9 +229,12 @@ async fn list_scouted_players(
         ));
     };
 
-    let min_passes = query.min_passes.unwrap_or(10);
-    let limit = query.limit.unwrap_or(25).min(100);
-    let rows = scouting::get_scouted_players(pool, min_passes, limit)
+    let filter = ScoutFilter {
+        min_passes: query.min_passes.unwrap_or(10),
+        limit: query.limit.unwrap_or(25).min(100),
+        ..Default::default()
+    };
+    let rows = scouting::query_scouted_players(pool, &filter)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Scouting query failed: {e}")))?;
 
@@ -241,6 +259,49 @@ async fn find_similar_players(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Similarity query failed: {e}")))?;
 
     Ok(Json(rows))
+}
+
+async fn get_player_ai_dossier(
+    State(state): State<AppState>,
+    Path(player_id): Path<i32>,
+) -> Result<Json<PlayerAiDossierResponse>, (StatusCode, String)> {
+    let Some(pool) = &state.db else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL is not connected.".to_string(),
+        ));
+    };
+
+    let dossier = ai_scout::generate_player_dossier(pool, player_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("AI dossier failed: {e}")))?;
+
+    match dossier {
+        Some(d) => Ok(Json(d)),
+        None => Err((StatusCode::NOT_FOUND, format!("Player {player_id} not found"))),
+    }
+}
+
+async fn query_ai_scouting_assistant(
+    State(state): State<AppState>,
+    Json(payload): Json<AssistantPromptRequest>,
+) -> Result<Json<AssistantQueryResponse>, (StatusCode, String)> {
+    let Some(pool) = &state.db else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL is not connected.".to_string(),
+        ));
+    };
+
+    if payload.prompt.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Prompt cannot be empty.".to_string()));
+    }
+
+    let result = ai_scout::run_assistant_query(pool, payload.prompt.trim())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Assistant query failed: {e}")))?;
+
+    Ok(Json(result))
 }
 
 async fn get_match_shots_from_db(
