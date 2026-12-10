@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: openscout-core
+    runtime: docker
+    rootDir: backend-rust
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3-flash-preview
+      - key: RUST_LOG
+        value: openscout_core=info,tower_http=info

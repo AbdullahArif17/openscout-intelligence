@@ -21,7 +21,7 @@ COPY --from=builder /app/target/release/openscout-core /usr/local/bin/openscout-
 COPY --from=builder /app/migrations ./migrations
 
 ENV RUST_LOG=openscout_core=info,tower_http=info
-ENV PORT=8080
-EXPOSE 8080
+ENV PORT=7860
+EXPOSE 7860
 
 CMD ["openscout-core"]
