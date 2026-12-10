@@ -1,0 +1,6 @@
+backend-rust/target
+backend/.venv
+frontend/node_modules
+frontend/.next
+outputs
+.git

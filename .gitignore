@@ -6,9 +6,10 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Env
+# Env & Vercel
 .env
 .env.local
+.vercel
 
 # Node / Frontend
 node_modules/
