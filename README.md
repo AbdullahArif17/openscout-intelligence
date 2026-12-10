@@ -1,6 +1,8 @@
 # OpenScout Intelligence
 
-A full-stack football scouting, spatial pitch analysis, and live 2026 match telemetry platform built with **Rust (`Axum` + `Tokio` + `SQLx`)**, **PostgreSQL 16**, **Next.js 15 (TypeScript)**, and a **Python (`mplsoccer` + `statsbombpy`)** visualization sidecar.
+**Live Production App:** https://frontend-topaz-six-52.vercel.app
+
+A full-stack football scouting, spatial pitch analysis, and live 2026 match telemetry platform built with **Rust (`Axum` + `Tokio` + `SQLx`)**, **PostgreSQL 16 (Neon)**, **Next.js 15 (TypeScript + Vercel)**, and a **Python (`mplsoccer` + `statsbombpy`)** visualization sidecar.
 
 ![OpenScout Intelligence Dashboard](docs/images/openscout_milestone3_dashboard.png)
 
