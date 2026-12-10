@@ -5,8 +5,7 @@ import { Activity, Bot, Database, Radar, Search, Sparkles } from "lucide-react";
 import { PitchShotMap, ShotPoint } from "@/components/PitchShotMap";
 import { AiScoutAssistant } from "@/components/AiScoutAssistant";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 
 interface HealthState {
   status: string;
@@ -108,7 +107,7 @@ export default function OpenScoutDashboard() {
   const [loading, setLoading] = useState<boolean>(false);
 
   useEffect(() => {
-    fetch(`${API_BASE}/health`)
+    fetch(`${API_BASE ? `${API_BASE}/health` : "/api/health"}`)
       .then((r) => r.json())
       .then(setHealth)
       .catch(() => setHealth(null));
